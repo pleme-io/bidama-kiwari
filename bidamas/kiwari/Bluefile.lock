@@ -1,12 +1,13 @@
 {
   "schema": 1,
-  "bluefile_b3": "b3:7136a41c38db7333d7ced0716dc7f501ee3f53369968e1eb46b254f583def6b8",
+  "bluefile_b3": "b3:e386b157613425e542526fd1115c024ab4bf4150a88e35a129808cee8aa8559e",
   "manifest": {
     "schema": 1,
     "name": "kiwari",
     "version": "0.1.1",
     "needs": {
-      "retsu": "^0.1.0"
+      "retsu": "^0.1.0",
+      "shuugou": "^0.1.0"
     },
     "when": "anytime",
     "sources": {},

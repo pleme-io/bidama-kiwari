@@ -34,6 +34,7 @@ each renderer arm sits beside the constructor it reads.
 """
 
 use("retsu", %i[concat_lists contains first flat_map is_empty last size])
+use("shuugou", [:as_set])
 
 # ── the vocabulary ─────────────────────────────────────────────────────────
 
@@ -719,14 +720,6 @@ def artifacts(g)
   ]
 end
 
-def listed(xs)
-  if xs.nil?
-    []
-  else
-    xs
-  end
-end
-
 @doc """
 refused: Every spelling an operator row lists as an alias. blue reads each
 one and a B-code refuses it (B0025 the symbols `&&`, `||` and `!`, B0031
@@ -737,7 +730,7 @@ the typographic ones), so the rows are the one list of refused spellings.
 """
 def refused(g)
   flat_map(
-    concat_lists(listed(g[:infix]), listed(g[:unary])),
+    concat_lists(as_set(g[:infix]), as_set(g[:unary])),
     (r) -> r[:aliases]
   )
 end
@@ -807,8 +800,8 @@ canonical grammar is the one a writer, or a model, is held to.
     member?("||", literals(canonical(blue))) #=> false
 """
 def canonical(g)
-  plain = (rows) -> map((r) -> assoc(r, :aliases, []), listed(rows))
-  kept = live_rules(listed(g[:rules]), refused(g), [])
+  plain = (rows) -> map((r) -> assoc(r, :aliases, []), as_set(rows))
+  kept = live_rules(as_set(g[:rules]), refused(g), [])
   assoc(
     assoc(assoc(g, :rules, kept), :infix, plain(g[:infix])),
     :unary,
@@ -1289,7 +1282,7 @@ an empty grammar.
     lark({rules: []}) #=> ""
 """
 def lark(g)
-  rules = listed(g[:rules])
+  rules = as_set(g[:rules])
   if is_empty(rules)
     ""
   else
@@ -1306,7 +1299,7 @@ def lark(g)
         [generated_by("//"), "start: #{first(rules)[:name]}"],
         concat_lists(
           map(line, rules),
-          map((e) -> lark_ignore(e, lexicals), listed(g[:extras]))
+          map((e) -> lark_ignore(e, lexicals), as_set(g[:extras]))
         )
       )
     )
@@ -1427,7 +1420,7 @@ def left_reach(edges, frontier, seen)
   else
     left_reach(
       edges,
-      distinct(flat_map(fresh, (n) -> listed(get(edges, n)))),
+      distinct(flat_map(fresh, (n) -> as_set(get(edges, n)))),
       concat_lists(seen, fresh)
     )
   end
@@ -1446,7 +1439,7 @@ def left_recursive(table)
     (r) -> r[:name],
     filter(
       fn(r)
-        member?(r[:name], left_reach(edges, listed(get(edges, r[:name])), []))
+        member?(r[:name], left_reach(edges, as_set(get(edges, r[:name])), []))
       end,
       table
     )
@@ -1594,7 +1587,7 @@ substitution cannot reach is refused, naming its rules.
 def left_free(table)
   loops = left_recursive(table)
   edges = left_edges(table)
-  opened = (n) -> size(filter((m) -> member?(n, listed(get(edges, m))), loops))
+  opened = (n) -> size(filter((m) -> member?(n, as_set(get(edges, m))), loops))
   done = paull(table, sort_keyed(opened, loops), [])
   left = left_recursive(done)
   if not is_empty(left)
@@ -1681,7 +1674,7 @@ def reserved_words(g)
   if r.nil?
     []
   else
-    distinct(concat_lists(listed(r[:surface]), listed(r[:block])))
+    distinct(concat_lists(as_set(r[:surface]), as_set(r[:block])))
   end
 end
 
@@ -1846,7 +1839,7 @@ GBNF refuses. An empty spec is an empty grammar.
     gbnf({rules: []}) #=> ""
 """
 def gbnf(g)
-  rules = listed(g[:rules])
+  rules = as_set(g[:rules])
   if is_empty(rules)
     ""
   else
@@ -1860,7 +1853,7 @@ def gbnf(g)
         "two rules have one GBNF name among #{join(names, " ")}"
       )
     end
-    extras = map((e) -> gbnf_extra(g, e), listed(g[:extras]))
+    extras = map((e) -> gbnf_extra(g, e), as_set(g[:extras]))
     words = reserved_words(g)
     line = fn(r)
       if r[:name] == g[:word] and not is_empty(words)
