@@ -779,6 +779,14 @@ def pruned(e, gone, dead)
   end
 end
 
+@doc """
+live_rules: The rules left once `pruned` takes every spelling in `gone` out of
+them, run again while one more rule is left matching nothing; `dead` names
+the rules already gone, and a reference to one goes too.
+
+    live_rules([], ["&&"], []) #=> []
+    map((r) -> r[:name], live_rules([rule("a", lit("&&"), nil), rule("b", ref("a"), nil), rule("c", lit("x"), nil)], ["&&"], [])) #=> ["c"]
+"""
 def live_rules(rules, gone, dead)
   bodies = map((r) -> assoc(r, :body, pruned(r[:body], gone, dead)), rules)
   now = map((r) -> r[:name], filter((r) -> r[:body].nil?, bodies))
@@ -832,6 +840,15 @@ def re_parse(source)
   first(r)
 end
 
+@doc """
+re_alt: The alternation that starts at index `i` of the characters `cs`, and
+the index past it: branches split at `|` make one `:alt`, and a single branch
+is its own `:cat`.
+
+    re_alt([], 0) #=> [{re: :cat, items: []}, 0]
+    first(re_alt(chars("a|b"), 0))[:re] #=> :alt
+    re_alt(chars("a|b"), 0)[1] #=> 3
+"""
 def re_alt(cs, i)
   r = re_cat(cs, i, [])
   if cs[r[1]] == "|"
@@ -848,6 +865,14 @@ def re_alt(cs, i)
   end
 end
 
+@doc """
+re_cat: The atoms of one branch, each with its quantifier, from index `i` of
+`cs` up to a `|`, a `)` or the end, after the items in `acc`, and the index
+where the branch stops.
+
+    re_cat([], 0, []) #=> [{re: :cat, items: []}, 0]
+    re_cat(chars("ab|c"), 0, []) #=> [{re: :cat, items: [{re: :char, text: "a"}, {re: :char, text: "b"}]}, 2]
+"""
 def re_cat(cs, i, acc)
   c = cs[i]
   if c.nil? or c == "|" or c == ")"
@@ -859,14 +884,32 @@ def re_cat(cs, i, acc)
   end
 end
 
+@doc """
+re_hex: The pattern character whose code point is `h` in hex, written in
+upper case.
+
+    re_hex("1f") #=> {re: :char, hex: "1F"}
+"""
 def re_hex(h)
   {re: :char, hex: upcase(h)}
 end
 
+@doc """
+re_rep: A pattern that repeats `item` at least `min` times and at most `max`,
+where a nil `max` sets no bound.
+
+    re_rep(re_hex("41"), 0, nil) #=> {re: :rep, item: {re: :char, hex: "41"}, min: 0, max: nil}
+"""
 def re_rep(item, min, max)
   {re: :rep, item:, min:, max:}
 end
 
+@doc """
+re_find: The index of the first `c` at or after index `i` of `cs`. A pattern
+that never closes is refused.
+
+    re_find(chars("u{41}"), 1, "}") #=> 4
+"""
 def re_find(cs, i, c)
   at = position(c, drop(i, cs))
   if at < 0
@@ -875,10 +918,25 @@ def re_find(cs, i, c)
   i + at
 end
 
+@doc """
+re_between: The text strictly between the indexes `open` and `close` of `cs`,
+as the inside of `{0,2}` or `\\u{41}`.
+
+    re_between(chars("{0,2}"), 0, 4) #=> "0,2"
+    re_between(chars("{}"), 0, 1) #=> ""
+"""
 def re_between(cs, open, close)
   join(take(close - open - 1, drop(open + 1, cs)), "")
 end
 
+@doc """
+re_atom: The one atom at index `i` of `cs`, and the index past it: a group
+(`(?:` and `(` alike), a class, an escape, `.` as any character but a line
+break, or the character itself.
+
+    re_atom(chars("x"), 0) #=> [{re: :char, text: "x"}, 1]
+    re_atom(chars("(?:a)"), 0) #=> [{re: :group, item: {re: :cat, items: [{re: :char, text: "a"}]}}, 5]
+"""
 def re_atom(cs, i)
   c = cs[i]
   if c == "("
@@ -903,6 +961,13 @@ def re_atom(cs, i)
   end
 end
 
+@doc """
+re_class: The character class whose body starts at index `i` of `cs`, just
+past its `[`, negated when the body opens with `^`, and the index past its
+`]`.
+
+    re_class(chars("[^a]"), 1) #=> [{re: :class, negated: true, ranges: [[{re: :char, text: "a"}, {re: :char, text: "a"}]]}, 4]
+"""
 def re_class(cs, i)
   negated = cs[i] == "^"
   from = if negated
@@ -914,6 +979,15 @@ def re_class(cs, i)
   [{re: :class, negated:, ranges: first(r)}, r[1]]
 end
 
+@doc """
+re_ranges: The ranges of a class body from index `i` of `cs` to its `]`,
+after those in `acc`, and the index past the `]`. Each range is a pair of
+characters; a lone character is a range of one, and a named class adds its
+own ranges.
+
+    re_ranges(chars("]"), 0, []) #=> [[], 1]
+    re_ranges(chars("a-c]"), 0, []) #=> [[[{re: :char, text: "a"}, {re: :char, text: "c"}]], 4]
+"""
 def re_ranges(cs, i, acc)
   c = cs[i]
   if c.nil?
@@ -934,6 +1008,13 @@ def re_ranges(cs, i, acc)
   end
 end
 
+@doc """
+re_class_char: The one character at index `i` of a class body, read through
+its escape when it has one, and the index past it.
+
+    re_class_char(chars("a"), 0) #=> [{re: :char, text: "a"}, 1]
+    re_class_char(chars("\\n"), 0) #=> [{re: :char, hex: "A"}, 2]
+"""
 def re_class_char(cs, i)
   if cs[i] == "\\"
     re_escape(cs, i + 1)
@@ -945,6 +1026,8 @@ end
 @doc """
 unicode_classes: The character classes a pattern names, as code point ranges in hex:
 `\\p{White_Space}`, `\\p{Cc}`, and `\\s` and `\\d` as tree-sitter reads them.
+
+    map(first, unicode_classes) #=> ["White_Space", "Cc", "d"]
 """
 def unicode_classes()
   [
@@ -968,6 +1051,12 @@ def unicode_classes()
   ]
 end
 
+@doc """
+re_named: The class that a name in `unicode_classes` stands for. A name not
+there is refused.
+
+    re_named("d") #=> {re: :class, negated: false, ranges: [[{re: :char, hex: "30"}, {re: :char, hex: "39"}]]}
+"""
 def re_named(name)
   row = filter((p) -> first(p) == name, unicode_classes)
   if is_empty(row)
@@ -980,6 +1069,15 @@ def re_named(name)
   }
 end
 
+@doc """
+re_escape: The escape whose letter stands at index `i` of `cs`, just past its
+backslash, and the index past it: a control (`\\n`, `\\t`, `\\r`), a code
+point (`\\x41`, `\\u{41}`), a named class (`\\p{Cc}`, `\\s`, `\\d`), or the
+character itself. A letter or digit kiwari does not know is refused.
+
+    re_escape(chars("x41"), 0) #=> [{re: :char, hex: "41"}, 3]
+    re_escape(chars("."), 0) #=> [{re: :char, text: "."}, 1]
+"""
 def re_escape(cs, i)
   c = cs[i]
   if c == "n"
@@ -1008,6 +1106,14 @@ def re_escape(cs, i)
   end
 end
 
+@doc """
+re_quantified: The atom with the quantifier at index `i` of `cs` put on it
+(`*`, `+`, `?`, `{m}`, `{m,}` or `{m,n}`), and the index past it. With no
+quantifier there, the atom stays as it is.
+
+    re_quantified([], re_hex("41"), 0) #=> [{re: :char, hex: "41"}, 0]
+    re_quantified(chars("a+"), {re: :char, text: "a"}, 1) #=> [{re: :rep, item: {re: :char, text: "a"}, min: 1, max: nil}, 2]
+"""
 def re_quantified(cs, atom, i)
   c = cs[i]
   if c == "*"
@@ -1033,6 +1139,13 @@ def re_quantified(cs, atom, i)
   end
 end
 
+@doc """
+re_bounds: The quantifier that writes a repetition's bounds: `*`, `+` and `?`
+where one fits, else `{m}`, `{m,}` or `{m,n}`.
+
+    re_bounds(re_rep(re_hex("41"), 0, nil)) #=> "*"
+    re_bounds(re_rep(re_hex("41"), 2, 3)) #=> "{2,3}"
+"""
 def re_bounds(t)
   lo = t[:min]
   hi = t[:max]
@@ -1051,14 +1164,34 @@ def re_bounds(t)
   end
 end
 
+@doc """
+hex8: A code point in hex as the eight-digit `\\U` escape that Python's `re`
+and GBNF both read.
+
+    hex8("1F") #=> "\\U0000001F"
+"""
 def hex8(h)
   "\\U#{join(repeatedly(() -> "0", 8 - length(h)), "")}#{h}"
 end
 
+@doc """
+controls: The control characters a literal writes as an escape, each paired
+with its escape: a line break, a tab and a carriage return.
+
+    size(controls) #=> 3
+    first(controls)[1] #=> "\\n"
+"""
 def controls()
   [[line_break, "\\n"], ["\t", "\\t"], ["\r", "\\r"]]
 end
 
+@doc """
+control_escape: The escape that a control character is written as, or nil
+for any other text.
+
+    control_escape("\t") #=> "\\t"
+    control_escape("a") #=> nil
+"""
 def control_escape(text)
   row = filter((c) -> first(c) == text, controls)
   if not is_empty(row)
@@ -1131,6 +1264,15 @@ def py_re(t)
   end
 end
 
+@doc """
+gbnf_char: A pattern character as GBNF writes it: a code point as `\\U`, a
+control as its escape, and a character GBNF reads as syntax by its `\\x`
+code. A backslash or a quote is syntax anywhere; `[`, `]`, `-` and `^` are
+syntax only inside a class (`in_class`).
+
+    gbnf_char({re: :char, text: "-"}, true) #=> "\\x2D"
+    gbnf_char({re: :char, text: "-"}, false) #=> "-"
+"""
 def gbnf_char(c, in_class)
   t = c[:text]
   specials = [
@@ -1216,6 +1358,13 @@ def token_re(e)
   end
 end
 
+@doc """
+text_literal: A literal's text as a quoted string, with its backslashes,
+quotes and control characters escaped, as Lark and GBNF both read it.
+
+    text_literal("") #=> "\"\""
+    text_literal("a\"b") #=> "\"a\\\"b\""
+"""
 def text_literal(text)
   escaped = replace(replace(text, "\\", "\\\\"), "\"", "\\\"")
   "\"#{reduce((s, c) -> replace(s, first(c), c[1]), escaped, controls)}\""
@@ -1224,11 +1373,22 @@ end
 @doc """
 lexical?: Whether a rule is a token: its body, under any precedence, is a pattern or a
 token, so Lark reads it as a terminal.
+
+    lexical?(rule("n", token(pat("[0-9]+")), nil)) #=> true
+    lexical?(rule("e", seq([]), nil)) #=> false
 """
 def lexical?(r)
   member?(bare(r[:body])[:kind], %i[token immediate pat])
 end
 
+@doc """
+lark_item: An expression as Lark writes it inside a rule: a literal quoted,
+a pattern or token as `/…/`, a reference to a token rule (one of
+`lexicals`) in upper case, and each combinator as its operator.
+
+    lark_item(seq([ref("num"), opt(lit("+"))]), ["num"]) #=> "NUM (\"+\")?"
+    lark_item(seq([]), []) #=> ""
+"""
 def lark_item(e, lexicals)
   k = e[:kind]
   each = (xs) -> map((x) -> lark_item(x, lexicals), xs)
@@ -1257,6 +1417,13 @@ def lark_item(e, lexicals)
   end
 end
 
+@doc """
+lark_ignore: The `%ignore` line for one extra. Lark ignores a pattern or a
+token rule, so any other extra is refused.
+
+    lark_ignore(ref("comment"), ["comment"]) #=> "%ignore COMMENT"
+    lark_ignore(pat("x"), []) #=> "%ignore /x/"
+"""
 def lark_ignore(e, lexicals)
   if e[:kind] == :pat
     "%ignore /#{py_re(re_parse(e[:source]))}/"
@@ -1304,6 +1471,13 @@ def lark(g)
   end
 end
 
+@doc """
+unwrapped: The expression under every field, alias and precedence that wraps
+it, since none of them changes what text it matches.
+
+    unwrapped(field("f", alias(lit("a"), "b"))) #=> lit("a")
+    unwrapped(seq([])) #=> seq([])
+"""
 def unwrapped(e)
   if member?(e[:kind], %i[field alias prec])
     unwrapped(e[:item])
@@ -1312,6 +1486,13 @@ def unwrapped(e)
   end
 end
 
+@doc """
+items_of: The items of one alternative in order, with each nested sequence
+flattened and each wrapper taken off.
+
+    items_of(seq([])) #=> []
+    items_of(seq([lit("a"), field("f", seq([ref("b"), lit("c")]))])) #=> [lit("a"), ref("b"), lit("c")]
+"""
 def items_of(e)
   b = unwrapped(e)
   if b[:kind] == :seq
@@ -1336,6 +1517,14 @@ def alts_of(e)
   end
 end
 
+@doc """
+nullable?: Whether an expression can match no text, where `nulls` names the
+rules already known to.
+
+    nullable?(seq([]), []) #=> true
+    nullable?(lit("a"), []) #=> false
+    nullable?(seq([opt(lit("a")), ref("b")]), ["b"]) #=> true
+"""
 def nullable?(e, nulls)
   k = e[:kind]
   if member?(k, %i[lit pat token immediate])
@@ -1353,6 +1542,14 @@ def nullable?(e, nulls)
   end
 end
 
+@doc """
+nullable_rules: The names of the rules in `table` that can match no text,
+grown from `nulls` until no more join: a rule joins when one of its
+alternatives holds only items that can.
+
+    nullable_rules([], []) #=> []
+    nullable_rules([{name: "a", alts: [[]]}, {name: "b", alts: [[ref("a")]]}, {name: "c", alts: [[lit("x")]]}], []) #=> ["a", "b"]
+"""
 def nullable_rules(table, nulls)
   now = map(
     (r) -> r[:name],
@@ -1368,6 +1565,13 @@ def nullable_rules(table, nulls)
   end
 end
 
+@doc """
+left_refs: The rules an expression can begin with, looking past each leading
+part that can match no text (`nulls` names the rules that can).
+
+    left_refs(lit("x"), []) #=> []
+    left_refs(seq([opt(lit("x")), ref("a")]), []) #=> ["a"]
+"""
 def left_refs(e, nulls)
   k = e[:kind]
   if k == :ref
@@ -1383,6 +1587,15 @@ def left_refs(e, nulls)
   end
 end
 
+@doc """
+leading_refs: The rules a run of items can begin with: those its first item
+begins with, and the next item's too while every item before can match no
+text.
+
+    leading_refs([], []) #=> []
+    leading_refs([ref("a"), ref("b")], ["a"]) #=> ["a", "b"]
+    leading_refs([ref("a"), ref("b")], []) #=> ["a"]
+"""
 def leading_refs(items, nulls)
   if is_empty(items)
     []
@@ -1396,6 +1609,13 @@ def leading_refs(items, nulls)
   end
 end
 
+@doc """
+left_edges: Each rule's name mapped to the rules it can begin with, the
+graph in which a cycle is left recursion.
+
+    left_edges([]) #=> {}
+    get(left_edges([{name: "e", alts: [[ref("e"), lit("+")], [lit("1")]]}]), "e") #=> ["e"]
+"""
 def left_edges(table)
   nulls = nullable_rules(table, [])
   reduce(
@@ -1411,6 +1631,13 @@ def left_edges(table)
   )
 end
 
+@doc """
+left_reach: Every rule that `frontier` reaches through the `edges` of
+`left_edges`, added to the rules in `seen`.
+
+    left_reach({}, [], []) #=> []
+    left_reach(left_edges([{name: "a", alts: [[ref("b")]]}, {name: "b", alts: [[ref("a")]]}]), ["a"], []) #=> ["a", "b"]
+"""
 def left_reach(edges, frontier, seen)
   fresh = filter((n) -> not member?(n, seen), frontier)
   if is_empty(fresh)
@@ -1444,14 +1671,32 @@ def left_recursive(table)
   )
 end
 
+@doc """
+opens_with?: Whether an alternative's first item is a reference to the rule
+`name`.
+
+    opens_with?([], "e") #=> false
+    opens_with?([ref("e"), lit("+")], "e") #=> true
+"""
 def opens_with?(alt, name)
   not is_empty(alt) and first(alt)[:kind] == :ref and first(alt)[:name] == name
 end
 
+@doc """
+alts_named: The alternatives of the rule `name` in `table`.
+
+    alts_named([{name: "e", alts: [[lit("1")]]}], "e") #=> [[lit("1")]]
+"""
 def alts_named(table, name)
   first(filter((r) -> r[:name] == name, table))[:alts]
 end
 
+@doc """
+replaced: The table with the rule `name` replaced, in its place, by the
+`rules` listed.
+
+    replaced([{name: "a", alts: []}, {name: "b", alts: []}], "a", []) #=> [{name: "b", alts: []}]
+"""
 def replaced(table, name, rules)
   flat_map(
     table,
@@ -1542,6 +1787,15 @@ def without_left_recursion(table, name, alts)
   end
 end
 
+@doc """
+paull: The table after Paull's substitution over the rules in `order`: an
+alternative that opens with a rule in `done` takes that rule's
+alternatives in its place, and then the rule's own loop becomes a tail
+(`without_left_recursion`).
+
+    paull([], [], []) #=> []
+    paull([{name: "e", alts: [[ref("e"), lit("+")], [lit("1")]]}], ["e"], []) #=> [{name: "e", alts: [[lit("1"), ref("e_tail")]]}, {name: "e_tail", alts: [[], [lit("+"), ref("e_tail")]]}]
+"""
 def paull(table, order, done)
   if is_empty(order)
     table
@@ -1597,6 +1851,13 @@ def left_free(table)
   done
 end
 
+@doc """
+gbnf_name: A rule's name as GBNF reads it, which takes no `_`: each `_` is a
+`-`, and a hidden rule's leading `_` reads `hidden-`.
+
+    gbnf_name("source_file") #=> "source-file"
+    gbnf_name("_top_statement") #=> "hidden-top-statement"
+"""
 def gbnf_name(name)
   if starts_with?(name, "_")
     "hidden#{replace(name, "_", "-")}"
@@ -1605,6 +1866,13 @@ def gbnf_name(name)
   end
 end
 
+@doc """
+spaced: An item with `ws` before it, unless it stands inside a token
+(`lexical`), where nothing may come between its characters.
+
+    spaced("\"x\"", false) #=> "ws \"x\""
+    spaced("\"x\"", true) #=> "\"x\""
+"""
 def spaced(s, lexical)
   if lexical
     s
@@ -1652,6 +1920,13 @@ def gbnf_item(e, lexical)
   end
 end
 
+@doc """
+gbnf_extra: One extra as GBNF, inside a token: an extra that names a rule is
+written as that rule's body.
+
+    gbnf_extra({rules: []}, lit("x")) #=> "\"x\""
+    gbnf_extra({rules: [rule("c", lit("#"), nil)]}, ref("c")) #=> "\"#\""
+"""
 def gbnf_extra(g, e)
   if e[:kind] == :ref
     gbnf_item(
@@ -1663,10 +1938,23 @@ def gbnf_extra(g, e)
   end
 end
 
+@doc """
+gbnf_alt: One alternative's items as GBNF, outside a token, joined by spaces.
+
+    gbnf_alt([]) #=> ""
+    gbnf_alt([lit("a"), ref("b_c")]) #=> "ws \"a\" b-c"
+"""
 def gbnf_alt(alt)
   join(map((x) -> gbnf_item(x, false), alt), " ")
 end
 
+@doc """
+reserved_words: The words a grammar reserves, its surface and block words
+together, each once; none when it reserves nothing.
+
+    reserved_words({}) #=> []
+    reserved_words({reserved: {surface: ["if", "end"], block: ["end"]}}) #=> ["if", "end"]
+"""
 def reserved_words(g)
   r = g[:reserved]
   if r.nil?
@@ -1712,6 +2000,13 @@ def point_char(n)
   end
 end
 
+@doc """
+range_without: The code points `lo` to `hi` as the ranges left once the
+sorted `points` are taken out; an empty range is no range.
+
+    range_without(1, 0, []) #=> []
+    range_without(97, 99, [98]) #=> [[point_char(97), point_char(97)], [point_char(99), point_char(99)]]
+"""
 def range_without(lo, hi, points)
   inside = filter((p) -> p >= lo and p <= hi, points)
   if lo > hi
@@ -1770,6 +2065,8 @@ end
 @doc """
 word_parts: A word pattern as its first character, the character it repeats after, and
 what may close it: the shape `first more* after` of an identifier.
+
+    word_parts(re_parse("ab*")) #=> {start: {re: :char, text: "a"}, more: {re: :char, text: "b"}, after: []}
 """
 def word_parts(tree)
   items = if tree[:re] == :cat
@@ -1795,6 +2092,8 @@ word_node: A word that is none of `words`, from the `prefix` read so far, as GBN
 character that keeps it on a word's path follows the path, any other
 leaves it, and it may end only where no word ends, or past a closing
 character there.
+
+    starts_with?(word_node(word_parts(re_parse("[a-z][a-z]*")), ["if"], ""), "(\"i\" (\"f\" (") #=> true
 """
 def word_node(parts, words, prefix)
   n = length(prefix)
@@ -4000,4 +4299,157 @@ test "a word pattern that is one character alone is refused"
   rescue e
     e.kind
   end == :kiwari_word
+end
+
+test "a pattern is read atom by atom, and the empty pattern is an empty branch"
+  refusal = fn(f)
+    begin
+      f()
+      nil
+    rescue e
+      e.kind
+    end
+  end
+  assert re_alt([], 0) == [{re: :cat, items: []}, 0]
+  assert re_cat([], 0, []) == [{re: :cat, items: []}, 0]
+  assert re_cat(chars("a)"), 0, []) ==
+    [{re: :cat, items: [{re: :char, text: "a"}]}, 1]
+  assert size(first(re_alt(chars("a|b|c"), 0))[:items]) == 3
+  assert re_atom(chars("(a)"), 0)[1] == 3
+  assert re_atom(chars("."), 0) ==
+    [{re: :class, negated: true, ranges: [[re_hex("A"), re_hex("A")]]}, 1]
+  assert re_class(chars("[]"), 1) ==
+    [{re: :class, negated: false, ranges: []}, 2]
+  assert re_ranges(chars("a-]"), 0, []) ==
+    [
+      [
+        [{re: :char, text: "a"}, {re: :char, text: "a"}],
+        [{re: :char, text: "-"}, {re: :char, text: "-"}]
+      ],
+      3
+    ]
+  assert re_ranges(chars("\\d]"), 0, []) == [[[re_hex("30"), re_hex("39")]], 3]
+  assert re_class_char(chars("\\x41"), 0) == [re_hex("41"), 4]
+  assert re_named("Cc")[:ranges] ==
+    [[re_hex("0"), re_hex("1F")], [re_hex("7F"), re_hex("9F")]]
+  assert refusal(() -> re_named("Nope")) == :kiwari_pattern
+  assert re_escape(chars("u{10FFFF}"), 0) == [re_hex("10FFFF"), 9]
+  assert re_escape(chars("n"), 0) == [re_hex("A"), 1]
+  assert refusal(() -> re_escape([], 0)) == :kiwari_pattern
+  assert re_find(chars("{}"), 0, "}") == 1
+  assert refusal(() -> re_find(chars("{"), 0, "}")) == :kiwari_pattern
+  assert re_between(chars("ab"), 0, 1) == ""
+  assert re_hex("a") == {re: :char, hex: "A"}
+  assert re_rep(re_hex("41"), 1, 1)[:max] == 1
+  assert re_quantified(chars("a{2,}"), re_hex("41"), 1) ==
+    [re_rep(re_hex("41"), 2, nil), 5]
+  assert re_quantified(chars("a{x}"), re_hex("41"), 1) == [re_hex("41"), 1]
+  assert map(
+    re_bounds,
+    [
+      re_rep(nil, 1, nil),
+      re_rep(nil, 0, 1),
+      re_rep(nil, 3, nil),
+      re_rep(nil, 2, 2)
+    ]
+  ) == ["+", "?", "{3,}", "{2}"]
+  assert map(first, unicode_classes) == %w[White_Space Cc d]
+end
+
+test "Lark and GBNF write each character and literal by the escape their reader takes"
+  refusal = fn(f)
+    begin
+      f()
+      nil
+    rescue e
+      e.kind
+    end
+  end
+  assert hex8("0") == "\\U00000000"
+  assert hex8("10FFFF") == "\\U0010FFFF"
+  assert map(first, controls) == [line_break, "\t", "\r"]
+  assert control_escape(line_break) == "\\n"
+  assert control_escape("").nil?
+  assert gbnf_char(re_hex("41"), false) == "\\U00000041"
+  assert gbnf_char({re: :char, text: "\""}, false) == "\\x22"
+  assert gbnf_char({re: :char, text: "]"}, false) == "]"
+  assert gbnf_char({re: :char, text: "\t"}, true) == "\\t"
+  assert text_literal("a\\b") == "\"a\\\\b\""
+  assert text_literal(line_break) == "\"\\n\""
+  assert char_range(%w[a z], (c) -> c) == "a-z"
+  assert lexical?(rule("x", prec(1, pat("a")), nil))
+  assert lexical?(rule("x", immediate(lit("a")), nil))
+  assert lexical?(rule("x", lit("a"), nil)) == false
+  assert lark_item(lit("a"), []) == "\"a\""
+  assert lark_item(ref("x"), []) == "x"
+  assert lark_item(choice([lit("a"), rep1(ref("b"))]), ["b"]) ==
+    "(\"a\" | (B)+)"
+  assert lark_item(field("f", rep(lit("a"))), []) == "(\"a\")*"
+  assert lark_item(token(lit("a")), []) == "/a/"
+  assert starts_with?(lark_ignore(pat("\\s"), []), "%ignore /[")
+  assert refusal(() -> lark_ignore(lit("a"), ["a"])) == :kiwari_extra
+end
+
+test "left recursion is found past every part that can match nothing, and becomes a tail"
+  assert unwrapped(prec(1, field("f", ref("a")))) == ref("a")
+  assert items_of(choice([lit("a")])) == [choice([lit("a")])]
+  assert nullable?(choice([lit("a"), rep(lit("b"))]), [])
+  assert nullable?(rep1(opt(lit("a"))), [])
+  assert nullable?(ref("a"), []) == false
+  assert nullable?(token(lit("a")), []) == false
+  assert nullable_rules([{name: "a", alts: [[ref("a")]]}], []) == []
+  assert left_refs(choice([ref("a"), seq([ref("b"), ref("c")])]), []) == %w[a b]
+  assert left_refs(field("f", ref("a")), []) == ["a"]
+  assert leading_refs([opt(ref("a")), lit("x"), ref("b")], []) == ["a"]
+  table = [
+    {name: "a", alts: [[ref("b"), lit("x")], [lit("1")]]},
+    {name: "b", alts: [[ref("a"), lit("y")]]}
+  ]
+  edges = left_edges(table)
+  assert edges["a"] == ["b"]
+  assert edges["b"] == ["a"]
+  assert left_reach(edges, ["a"], ["a"]) == ["a"]
+  assert left_reach(edges, ["b"], []) == %w[b a]
+  assert opens_with?([lit("e")], "e") == false
+  assert opens_with?([ref("f")], "e") == false
+  assert alts_named(table, "b") == [[ref("a"), lit("y")]]
+  assert replaced([], "a", table) == []
+  assert map((r) -> r[:name], replaced([{name: "a", alts: []}], "a", table)) ==
+    %w[a b]
+  assert trimmed([]) == []
+  assert without_left_recursion([{name: "e", alts: []}], "e", [[lit("1")]]) ==
+    [{name: "e", alts: [[lit("1")]]}]
+  assert left_recursive(table) == %w[a b]
+  assert left_recursive(paull(table, %w[a b], [])) == []
+  assert paull(table, [], []) == table
+end
+
+test "GBNF names rules without `_`, and a code point survives the round trip"
+  assert gbnf_name("") == ""
+  assert gbnf_name("a") == "a"
+  assert spaced("", false) == "ws "
+  assert gbnf_extra({rules: []}, pat("a")) == "(\"a\")"
+  assert gbnf_alt([opt(lit("a"))]) == "(ws \"a\")?"
+  assert reserved_words({reserved: {block: ["do"]}}) == ["do"]
+  assert reserved_words({reserved: {}}) == []
+  assert code_point(point_char(8801)) == 8801
+  assert code_point(re_hex("0")) == 0
+  assert point_char(16) == re_hex("10")
+  assert range_without(97, 97, []) == [[point_char(97), point_char(97)]]
+  assert range_without(97, 99, [97, 98, 99]) == []
+end
+
+test "a rule that refers only to rules a refused spelling left empty leaves too"
+  assert live_rules([], [], []) == []
+  kept = live_rules(
+    [
+      rule("a", lit("&&"), nil),
+      rule("b", seq([ref("a"), lit("x")]), nil),
+      rule("c", choice([ref("b"), lit("y")]), nil)
+    ],
+    ["&&"],
+    []
+  )
+  assert map((r) -> r[:name], kept) == ["c"]
+  assert first(kept)[:body] == choice([lit("y")])
 end
