@@ -1088,12 +1088,19 @@ def py_char(c, specials)
   end
 end
 
-def py_range(r)
-  lo = py_char(first(r), "\\]^-[/")
+@doc """
+char_range: One character-class range written by `char`, the target's escape
+for one character: a single character when both ends agree, `lo-hi` otherwise.
+
+    char_range(["a", "c"], (c) -> c) #=> "a-c"
+    char_range(["x", "x"], (c) -> c) #=> "x"
+"""
+def char_range(r, char)
+  lo = char(first(r))
   if first(r) == r[1]
     lo
   else
-    "#{lo}-#{py_char(r[1], "\\]^-[/")}"
+    "#{lo}-#{char(r[1])}"
   end
 end
 
@@ -1118,7 +1125,7 @@ def py_re(t)
     else
       ""
     end
-    "[#{negation}#{join(map(py_range, t[:ranges]), "")}]"
+    "[#{negation}#{join(map((r) -> char_range(r, (c) -> py_char(c, "\\]^-[/")), t[:ranges]), "")}]"
   else
     py_char(t, "\\.^$|?*+()[]{}/")
   end
@@ -1143,15 +1150,6 @@ def gbnf_char(c, in_class)
     "\\x#{first(row)[1]}"
   else
     t
-  end
-end
-
-def gbnf_range(r)
-  lo = gbnf_char(first(r), true)
-  if first(r) == r[1]
-    lo
-  else
-    "#{lo}-#{gbnf_char(r[1], true)}"
   end
 end
 
@@ -1180,7 +1178,7 @@ def gbnf_re(t)
     else
       ""
     end
-    "[#{negation}#{join(map(gbnf_range, t[:ranges]), "")}]"
+    "[#{negation}#{join(map((r) -> char_range(r, (c) -> gbnf_char(c, true)), t[:ranges]), "")}]"
   else
     "\"#{gbnf_char(t, false)}\""
   end
