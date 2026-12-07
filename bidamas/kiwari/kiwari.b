@@ -17,6 +17,9 @@ below; every artifact a tool wants is rendered from that one value:
   injections.scm     injections(g)          from the injections it declares
   *.kiwari.json     spec_json(g)           operators, keywords and each
                                             rule's lowering, for Rust
+  *.lark            lark(canonical(g))     the canonical grammar, for Lark
+  *.gbnf            gbnf(canonical(g))     the canonical grammar, for
+                                            llama.cpp and llguidance
 
 Each rule carries how its node LOWERS to the language's tree (a template:
 `["list", ["sym", "define"], ["field", "name"], …]`), so the spec says what
@@ -710,8 +713,1174 @@ def artifacts(g)
     ["indents.scm", () -> indents(g)],
     ["locals.scm", () -> locals(g)],
     ["injections.scm", () -> injections(g)],
-    ["#{g[:name]}.kiwari.json", () -> unlines([spec_json(g)])]
+    ["#{g[:name]}.kiwari.json", () -> unlines([spec_json(g)])],
+    ["#{g[:name]}.lark", () -> lark(canonical(g))],
+    ["#{g[:name]}.gbnf", () -> gbnf(canonical(g))]
   ]
+end
+
+def listed(xs)
+  if xs.nil?
+    []
+  else
+    xs
+  end
+end
+
+@doc """
+refused: Every spelling an operator row lists as an alias. blue reads each
+one and a B-code refuses it (B0025 the symbols `&&`, `||` and `!`, B0031
+the typographic ones), so the rows are the one list of refused spellings.
+
+    refused({rules: []}) #=> []
+    refused({infix: [{op: "or", aliases: ["||"]}], rules: []}) #=> ["||"]
+"""
+def refused(g)
+  flat_map(
+    concat_lists(listed(g[:infix]), listed(g[:unary])),
+    (r) -> r[:aliases]
+  )
+end
+
+@doc """
+pruned: The expression with every literal in `gone` and every reference to
+a rule in `dead` taken out, or nil when it is left matching nothing.
+
+    pruned(choice([lit("&&"), lit("and")]), ["&&"], []) #=> choice([lit("and")])
+    pruned(seq([lit("a"), lit("&&")]), ["&&"], []) #=> nil
+    pruned(seq([lit("a"), opt(lit("&&"))]), ["&&"], []) #=> seq([lit("a")])
+    pruned(ref("x"), [], ["x"]) #=> nil
+"""
+def pruned(e, gone, dead)
+  k = e[:kind]
+  if k == :lit
+    if not member?(e[:text], gone)
+      e
+    end
+  elsif k == :ref
+    if not member?(e[:name], dead)
+      e
+    end
+  elsif k == :pat
+    e
+  elsif k == :seq
+    items = map((x) -> pruned(x, gone, dead), e[:items])
+    if not member?(nil, items)
+      seq(filter((x) -> x != seq([]), items))
+    end
+  elsif k == :choice
+    items = filter(
+      (x) -> not x.nil?,
+      map((x) -> pruned(x, gone, dead), e[:items])
+    )
+    if not is_empty(items)
+      choice(items)
+    end
+  else
+    inner = pruned(e[:item], gone, dead)
+    if not inner.nil?
+      assoc(e, :item, inner)
+    elsif k == :opt or k == :rep
+      seq([])
+    end
+  end
+end
+
+def live_rules(rules, gone, dead)
+  bodies = map((r) -> assoc(r, :body, pruned(r[:body], gone, dead)), rules)
+  now = map((r) -> r[:name], filter((r) -> r[:body].nil?, bodies))
+  if size(now) == size(dead)
+    filter((r) -> not r[:body].nil?, bodies)
+  else
+    live_rules(rules, gone, now)
+  end
+end
+
+@doc """
+canonical: The grammar with one spelling for each meaning: every spelling
+`refused` names leaves the rules, a rule then left matching nothing leaves
+with every reference to it, and the operator rows keep no aliases. kiwari's
+own grammar still reads the aliases, so blue can name what it refuses; the
+canonical grammar is the one a writer, or a model, is held to.
+
+    canonical({rules: []})[:rules] #=> []
+    member?("||", literals(canonical(blue))) #=> false
+"""
+def canonical(g)
+  plain = (rows) -> map((r) -> assoc(r, :aliases, []), listed(rows))
+  kept = live_rules(listed(g[:rules]), refused(g), [])
+  assoc(
+    assoc(assoc(g, :rules, kept), :infix, plain(g[:infix])),
+    :unary,
+    plain(g[:unary])
+  )
+end
+
+@doc """
+re_parse: A pattern in tree-sitter's dialect, as a tree each renderer reads:
+`:alt` and `:cat` of items, `:group`, `:rep` with `min` and `max` (nil for
+no bound), `:class` of ranges, and `:char`, a character as its `text` or
+its code point in `hex`. A construct blue's grammar does not use is
+refused, naming where it stands.
+
+    re_parse("ab")[:items] #=> [{re: :char, text: "a"}, {re: :char, text: "b"}]
+    re_parse("a|b")[:re] #=> :alt
+    re_parse("x{0,2}")[:items] #=> [{re: :rep, item: {re: :char, text: "x"}, min: 0, max: 2}]
+"""
+def re_parse(source)
+  cs = chars(source)
+  r = re_alt(cs, 0)
+  if r[1] != size(cs)
+    raise(
+      :kiwari_pattern,
+      "kiwari reads no #{cs[r[1]]} at #{to_s(r[1])} of /#{source}/"
+    )
+  end
+  first(r)
+end
+
+def re_alt(cs, i)
+  r = re_cat(cs, i, [])
+  if cs[r[1]] == "|"
+    more = re_alt(cs, r[1] + 1)
+    tail = first(more)
+    items = if tail[:re] == :alt
+      tail[:items]
+    else
+      [tail]
+    end
+    [{re: :alt, items: concat_lists([first(r)], items)}, more[1]]
+  else
+    r
+  end
+end
+
+def re_cat(cs, i, acc)
+  c = cs[i]
+  if c.nil? or c == "|" or c == ")"
+    [{re: :cat, items: acc}, i]
+  else
+    a = re_atom(cs, i)
+    q = re_quantified(cs, first(a), a[1])
+    re_cat(cs, q[1], concat_lists(acc, [first(q)]))
+  end
+end
+
+def re_hex(h)
+  {re: :char, hex: upcase(h)}
+end
+
+def re_rep(item, min, max)
+  {re: :rep, item:, min:, max:}
+end
+
+def re_find(cs, i, c)
+  at = position(c, drop(i, cs))
+  if at < 0
+    raise(:kiwari_pattern, "kiwari finds no #{c} closing #{join(cs, "")}")
+  end
+  i + at
+end
+
+def re_between(cs, open, close)
+  join(take(close - open - 1, drop(open + 1, cs)), "")
+end
+
+def re_atom(cs, i)
+  c = cs[i]
+  if c == "("
+    start = if cs[i + 1] == "?" and cs[i + 2] == ":"
+      i + 3
+    else
+      i + 1
+    end
+    inner = re_alt(cs, start)
+    if cs[inner[1]] != ")"
+      raise(:kiwari_pattern, "kiwari finds no ) closing #{join(cs, "")}")
+    end
+    [{re: :group, item: first(inner)}, inner[1] + 1]
+  elsif c == "["
+    re_class(cs, i + 1)
+  elsif c == "\\"
+    re_escape(cs, i + 1)
+  elsif c == "."
+    [{re: :class, negated: true, ranges: [[re_hex("A"), re_hex("A")]]}, i + 1]
+  else
+    [{re: :char, text: c}, i + 1]
+  end
+end
+
+def re_class(cs, i)
+  negated = cs[i] == "^"
+  from = if negated
+    i + 1
+  else
+    i
+  end
+  r = re_ranges(cs, from, [])
+  [{re: :class, negated:, ranges: first(r)}, r[1]]
+end
+
+def re_ranges(cs, i, acc)
+  c = cs[i]
+  if c.nil?
+    raise(:kiwari_pattern, "kiwari finds no ] closing #{join(cs, "")}")
+  elsif c == "]"
+    [acc, i + 1]
+  elsif c == "\\" and member?(cs[i + 1], %w[p s d])
+    p = re_escape(cs, i + 1)
+    re_ranges(cs, p[1], concat_lists(acc, first(p)[:ranges]))
+  else
+    lo = re_class_char(cs, i)
+    if cs[lo[1]] == "-" and cs[lo[1] + 1] != "]"
+      hi = re_class_char(cs, lo[1] + 1)
+      re_ranges(cs, hi[1], concat_lists(acc, [[first(lo), first(hi)]]))
+    else
+      re_ranges(cs, lo[1], concat_lists(acc, [[first(lo), first(lo)]]))
+    end
+  end
+end
+
+def re_class_char(cs, i)
+  if cs[i] == "\\"
+    re_escape(cs, i + 1)
+  else
+    [{re: :char, text: cs[i]}, i + 1]
+  end
+end
+
+@doc """
+unicode_classes: The character classes a pattern names, as code point ranges in hex:
+`\\p{White_Space}`, `\\p{Cc}`, and `\\s` and `\\d` as tree-sitter reads them.
+"""
+def unicode_classes()
+  [
+    [
+      "White_Space",
+      [
+        %w[9 D],
+        %w[20 20],
+        %w[85 85],
+        %w[A0 A0],
+        %w[1680 1680],
+        %w[2000 200A],
+        %w[2028 2029],
+        %w[202F 202F],
+        %w[205F 205F],
+        %w[3000 3000]
+      ]
+    ],
+    ["Cc", [%w[0 1F], %w[7F 9F]]],
+    ["d", [%w[30 39]]]
+  ]
+end
+
+def re_named(name)
+  row = filter((p) -> first(p) == name, unicode_classes)
+  if is_empty(row)
+    raise(:kiwari_pattern, "kiwari knows no character class #{name}")
+  end
+  {
+    re: :class,
+    negated: false,
+    ranges: map((r) -> [re_hex(first(r)), re_hex(r[1])], first(row)[1])
+  }
+end
+
+def re_escape(cs, i)
+  c = cs[i]
+  if c == "n"
+    [re_hex("A"), i + 1]
+  elsif c == "t"
+    [re_hex("9"), i + 1]
+  elsif c == "r"
+    [re_hex("D"), i + 1]
+  elsif c == "x"
+    [re_hex(join([cs[i + 1], cs[i + 2]], "")), i + 3]
+  elsif c == "u" and cs[i + 1] == "{"
+    close = re_find(cs, i + 1, "}")
+    [re_hex(re_between(cs, i + 1, close)), close + 1]
+  elsif c == "p" and cs[i + 1] == "{"
+    close = re_find(cs, i + 1, "}")
+    [re_named(re_between(cs, i + 1, close)), close + 1]
+  elsif c == "s"
+    [re_named("White_Space"), i + 1]
+  elsif c == "d"
+    [re_named("d"), i + 1]
+  elsif c.nil? or
+      contains?("abcefghijklmoqvwyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", c)
+    raise(:kiwari_pattern, "kiwari reads no escape \\#{c} in #{join(cs, "")}")
+  else
+    [{re: :char, text: c}, i + 1]
+  end
+end
+
+def re_quantified(cs, atom, i)
+  c = cs[i]
+  if c == "*"
+    [re_rep(atom, 0, nil), i + 1]
+  elsif c == "+"
+    [re_rep(atom, 1, nil), i + 1]
+  elsif c == "?"
+    [re_rep(atom, 0, 1), i + 1]
+  elsif c == "{" and contains?("0123456789", to_s(cs[i + 1]))
+    close = re_find(cs, i, "}")
+    bounds = split(re_between(cs, i, close), ",")
+    lo = to_int!(first(bounds))
+    hi = if size(bounds) == 1
+      lo
+    elsif bounds[1] == ""
+      nil
+    else
+      to_int!(bounds[1])
+    end
+    [re_rep(atom, lo, hi), close + 1]
+  else
+    [atom, i]
+  end
+end
+
+def re_bounds(t)
+  lo = t[:min]
+  hi = t[:max]
+  if lo == 0 and hi.nil?
+    "*"
+  elsif lo == 1 and hi.nil?
+    "+"
+  elsif lo == 0 and hi == 1
+    "?"
+  elsif hi.nil?
+    "{#{to_s(lo)},}"
+  elsif lo == hi
+    "{#{to_s(lo)}}"
+  else
+    "{#{to_s(lo)},#{to_s(hi)}}"
+  end
+end
+
+def hex8(h)
+  "\\U#{join(repeatedly(() -> "0", 8 - length(h)), "")}#{h}"
+end
+
+def controls()
+  [[line_break, "\\n"], ["\t", "\\t"], ["\r", "\\r"]]
+end
+
+def control_escape(text)
+  row = filter((c) -> first(c) == text, controls)
+  if not is_empty(row)
+    first(row)[1]
+  end
+end
+
+@doc """
+py_char: A pattern character as Python's `re` reads it inside a Lark literal. A quote is
+written by its code, since Lark reads a backslash before one as an escape
+of the quote alone.
+
+    py_char({re: :char, text: "\""}, "") #=> "\\x22"
+"""
+def py_char(c, specials)
+  t = c[:text]
+  if t.nil?
+    hex8(c[:hex])
+  elsif t == "\""
+    "\\x22"
+  elsif not control_escape(t).nil?
+    control_escape(t)
+  elsif contains?(specials, t)
+    "\\#{t}"
+  else
+    t
+  end
+end
+
+def py_range(r)
+  lo = py_char(first(r), "\\]^-[/")
+  if first(r) == r[1]
+    lo
+  else
+    "#{lo}-#{py_char(r[1], "\\]^-[/")}"
+  end
+end
+
+@doc """
+py_re: A pattern tree as Python's `re` reads it, `/` escaped for a Lark literal.
+
+    py_re(re_parse("a|b")) #=> "(?:a|b)"
+"""
+def py_re(t)
+  k = t[:re]
+  if k == :alt
+    "(?:#{join(map(py_re, t[:items]), "|")})"
+  elsif k == :cat
+    join(map(py_re, t[:items]), "")
+  elsif k == :group
+    "(?:#{py_re(t[:item])})"
+  elsif k == :rep
+    "(?:#{py_re(t[:item])})#{re_bounds(t)}"
+  elsif k == :class
+    negation = if t[:negated]
+      "^"
+    else
+      ""
+    end
+    "[#{negation}#{join(map(py_range, t[:ranges]), "")}]"
+  else
+    py_char(t, "\\.^$|?*+()[]{}/")
+  end
+end
+
+def gbnf_char(c, in_class)
+  t = c[:text]
+  specials = [
+    ["\\", "5C"],
+    ["\"", "22"],
+    ["]", "5D"],
+    ["[", "5B"],
+    %w[- 2D],
+    %w[^ 5E]
+  ]
+  row = filter((s) -> first(s) == t, specials)
+  if t.nil?
+    hex8(c[:hex])
+  elsif not control_escape(t).nil?
+    control_escape(t)
+  elsif not is_empty(row) and (in_class or member?(t, ["\\", "\""]))
+    "\\x#{first(row)[1]}"
+  else
+    t
+  end
+end
+
+def gbnf_range(r)
+  lo = gbnf_char(first(r), true)
+  if first(r) == r[1]
+    lo
+  else
+    "#{lo}-#{gbnf_char(r[1], true)}"
+  end
+end
+
+@doc """
+gbnf_re: A pattern tree as GBNF, the grammar format llama.cpp reads.
+
+    gbnf_re(re_parse("[a-c]+")) #=> "([a-c])+"
+"""
+def gbnf_re(t)
+  k = t[:re]
+  if k == :alt
+    "(#{join(map(gbnf_re, t[:items]), " | ")})"
+  elsif k == :cat
+    if is_empty(t[:items])
+      "\"\""
+    else
+      join(map(gbnf_re, t[:items]), " ")
+    end
+  elsif k == :group
+    "(#{gbnf_re(t[:item])})"
+  elsif k == :rep
+    "(#{gbnf_re(t[:item])})#{re_bounds(t)}"
+  elsif k == :class
+    negation = if t[:negated]
+      "^"
+    else
+      ""
+    end
+    "[#{negation}#{join(map(gbnf_range, t[:ranges]), "")}]"
+  else
+    "\"#{gbnf_char(t, false)}\""
+  end
+end
+
+@doc """
+token_re: A token's expression as one pattern tree: its literals as characters, its
+patterns parsed. A token names no rule, so a reference in one is refused.
+
+    py_re(token_re(seq([lit("#"), pat("[a-z]*")]))) #=> "#(?:[a-z])*"
+"""
+def token_re(e)
+  k = e[:kind]
+  if k == :lit
+    {re: :cat, items: map((c) -> {re: :char, text: c}, chars(e[:text]))}
+  elsif k == :pat
+    re_parse(e[:source])
+  elsif k == :seq
+    {re: :cat, items: map(token_re, e[:items])}
+  elsif k == :choice
+    {re: :alt, items: map(token_re, e[:items])}
+  elsif k == :rep
+    re_rep(token_re(e[:item]), 0, nil)
+  elsif k == :rep1
+    re_rep(token_re(e[:item]), 1, nil)
+  elsif k == :opt
+    re_rep(token_re(e[:item]), 0, 1)
+  elsif k == :ref
+    raise(
+      :kiwari_token,
+      "a token holds no rule, and this one names #{e[:name]}"
+    )
+  else
+    token_re(e[:item])
+  end
+end
+
+def text_literal(text)
+  escaped = replace(replace(text, "\\", "\\\\"), "\"", "\\\"")
+  "\"#{reduce((s, c) -> replace(s, first(c), c[1]), escaped, controls)}\""
+end
+
+@doc """
+lexical?: Whether a rule is a token: its body, under any precedence, is a pattern or a
+token, so Lark reads it as a terminal.
+"""
+def lexical?(r)
+  member?(bare(r[:body])[:kind], %i[token immediate pat])
+end
+
+def lark_item(e, lexicals)
+  k = e[:kind]
+  each = (xs) -> map((x) -> lark_item(x, lexicals), xs)
+  if k == :lit
+    text_literal(e[:text])
+  elsif k == :pat or k == :token or k == :immediate
+    "/#{py_re(token_re(e))}/"
+  elsif k == :ref
+    if member?(e[:name], lexicals)
+      upcase(e[:name])
+    else
+      e[:name]
+    end
+  elsif k == :seq
+    join(each(e[:items]), " ")
+  elsif k == :choice
+    "(#{join(each(e[:items]), " | ")})"
+  elsif k == :rep
+    "(#{lark_item(e[:item], lexicals)})*"
+  elsif k == :rep1
+    "(#{lark_item(e[:item], lexicals)})+"
+  elsif k == :opt
+    "(#{lark_item(e[:item], lexicals)})?"
+  else
+    lark_item(e[:item], lexicals)
+  end
+end
+
+def lark_ignore(e, lexicals)
+  if e[:kind] == :pat
+    "%ignore /#{py_re(re_parse(e[:source]))}/"
+  elsif e[:kind] == :ref and member?(e[:name], lexicals)
+    "%ignore #{upcase(e[:name])}"
+  else
+    raise(
+      :kiwari_extra,
+      "Lark ignores a pattern or a token rule, not #{to_s(e)}"
+    )
+  end
+end
+
+@doc """
+lark: The grammar as Lark reads it, for an Earley parser: each token rule a
+terminal, every other rule a rule, the extras ignored, and the first rule
+the start. Precedence and conflicts are tree-sitter's way to pick one tree;
+an Earley parser keeps every tree, so neither is written. An empty spec is
+an empty grammar.
+
+    lark({rules: []}) #=> ""
+"""
+def lark(g)
+  rules = listed(g[:rules])
+  if is_empty(rules)
+    ""
+  else
+    lexicals = map((r) -> r[:name], filter(lexical?, rules))
+    line = fn(r)
+      if member?(r[:name], lexicals)
+        "#{upcase(r[:name])}: /#{py_re(token_re(r[:body]))}/"
+      else
+        "#{r[:name]}: #{lark_item(r[:body], lexicals)}"
+      end
+    end
+    unlines(
+      concat_lists(
+        [generated_by("//"), "start: #{first(rules)[:name]}"],
+        concat_lists(
+          map(line, rules),
+          map((e) -> lark_ignore(e, lexicals), listed(g[:extras]))
+        )
+      )
+    )
+  end
+end
+
+def unwrapped(e)
+  if member?(e[:kind], %i[field alias prec])
+    unwrapped(e[:item])
+  else
+    e
+  end
+end
+
+def items_of(e)
+  b = unwrapped(e)
+  if b[:kind] == :seq
+    flat_map(b[:items], items_of)
+  else
+    [b]
+  end
+end
+
+@doc """
+alts_of: A rule's body as its alternatives, each a list of items, with every field,
+alias and precedence above them taken off.
+
+    alts_of(choice([lit("a"), seq([ref("b"), field("f", lit("c"))])])) #=> [[lit("a")], [ref("b"), lit("c")]]
+"""
+def alts_of(e)
+  b = unwrapped(e)
+  if b[:kind] == :choice
+    flat_map(b[:items], alts_of)
+  else
+    [items_of(b)]
+  end
+end
+
+def nullable?(e, nulls)
+  k = e[:kind]
+  if member?(k, %i[lit pat token immediate])
+    false
+  elsif k == :ref
+    member?(e[:name], nulls)
+  elsif k == :seq
+    every?((x) -> nullable?(x, nulls), e[:items])
+  elsif k == :choice
+    any?((x) -> nullable?(x, nulls), e[:items])
+  elsif k == :opt or k == :rep
+    true
+  else
+    nullable?(e[:item], nulls)
+  end
+end
+
+def nullable_rules(table, nulls)
+  now = map(
+    (r) -> r[:name],
+    filter(
+      (r) -> any?((alt) -> every?((x) -> nullable?(x, nulls), alt), r[:alts]),
+      table
+    )
+  )
+  if size(now) == size(nulls)
+    now
+  else
+    nullable_rules(table, now)
+  end
+end
+
+def left_refs(e, nulls)
+  k = e[:kind]
+  if k == :ref
+    [e[:name]]
+  elsif k == :seq
+    leading_refs(e[:items], nulls)
+  elsif k == :choice
+    flat_map(e[:items], (x) -> left_refs(x, nulls))
+  elsif member?(k, %i[lit pat token immediate])
+    []
+  else
+    left_refs(e[:item], nulls)
+  end
+end
+
+def leading_refs(items, nulls)
+  if is_empty(items)
+    []
+  elsif nullable?(first(items), nulls)
+    concat_lists(
+      left_refs(first(items), nulls),
+      leading_refs(retsu::rest(items), nulls)
+    )
+  else
+    left_refs(first(items), nulls)
+  end
+end
+
+def left_edges(table)
+  nulls = nullable_rules(table, [])
+  reduce(
+    fn(m, r)
+      assoc(
+        m,
+        r[:name],
+        distinct(flat_map(r[:alts], (alt) -> leading_refs(alt, nulls)))
+      )
+    end,
+    {},
+    table
+  )
+end
+
+def left_reach(edges, frontier, seen)
+  fresh = filter((n) -> not member?(n, seen), frontier)
+  if is_empty(fresh)
+    seen
+  else
+    left_reach(
+      edges,
+      distinct(flat_map(fresh, (n) -> listed(get(edges, n)))),
+      concat_lists(seen, fresh)
+    )
+  end
+end
+
+@doc """
+left_recursive: The rules that can begin with themselves, past any part that can match
+nothing.
+
+    left_recursive([{name: "e", alts: [[ref("e"), lit("+")], [lit("1")]]}]) #=> ["e"]
+    left_recursive([{name: "e", alts: [[lit("1"), ref("e")]]}]) #=> []
+"""
+def left_recursive(table)
+  edges = left_edges(table)
+  map(
+    (r) -> r[:name],
+    filter(
+      fn(r)
+        member?(r[:name], left_reach(edges, listed(get(edges, r[:name])), []))
+      end,
+      table
+    )
+  )
+end
+
+def opens_with?(alt, name)
+  not is_empty(alt) and first(alt)[:kind] == :ref and first(alt)[:name] == name
+end
+
+def alts_named(table, name)
+  first(filter((r) -> r[:name] == name, table))[:alts]
+end
+
+def replaced(table, name, rules)
+  flat_map(
+    table,
+    fn(r)
+      if r[:name] == name
+        rules
+      else
+        [r]
+      end
+    end
+  )
+end
+
+@doc """
+trimmed: The steps of a loop, each step's trailing optional part dropped when that part
+is a step alone: the loop can take it as its next step, so the option only
+gives the same text a second parse.
+
+    trimmed([[lit("."), opt(ref("args"))], [ref("args")]]) #=> [[lit(".")], [ref("args")]]
+    trimmed([[lit("."), opt(ref("args"))]]) #=> [[lit("."), opt(ref("args"))]]
+"""
+def trimmed(steps)
+  map(
+    fn(s)
+      if not is_empty(s) and
+          last(s)[:kind] == :opt and
+          member?([unwrapped(last(s)[:item])], steps)
+        butlast(s)
+      else
+        s
+      end
+    end,
+    steps
+  )
+end
+
+@doc """
+without_left_recursion: The rule with its alternatives `alts`, a loop `A → A γ | β` turned into
+`A → β A_tail` and `A_tail → γ A_tail | ε`. A step that ends in the rule
+itself (`A → A op A`) ends instead in `A_head`, the alternatives β, since a
+second `A_tail` there only gives the same text a second parse.
+
+    without_left_recursion([{name: "e", alts: []}], "e", [[ref("e"), lit("+"), ref("e")], [lit("1")]]) #=> [{name: "e", alts: [[ref("e_head"), ref("e_tail")]]}, {name: "e_head", alts: [[lit("1")]]}, {name: "e_tail", alts: [[], [lit("+"), ref("e_head"), ref("e_tail")]]}]
+"""
+def without_left_recursion(table, name, alts)
+  looping = filter((alt) -> opens_with?(alt, name), alts)
+  if is_empty(looping)
+    replaced(table, name, [{name:, alts:}])
+  else
+    tail = ref("#{name}_tail")
+    start = ref("#{name}_head")
+    base = filter((alt) -> not opens_with?(alt, name), alts)
+    bodies = map(retsu::rest, looping)
+    closes = (b) -> not is_empty(b) and last(b) == ref(name)
+    steps = trimmed(
+      map(
+        fn(b)
+          if closes(b)
+            concat_lists(butlast(b), [start])
+          else
+            b
+          end
+        end,
+        bodies
+      )
+    )
+    after = {
+      name: tail[:name],
+      alts: concat_lists([[]], map((s) -> concat_lists(s, [tail]), steps))
+    }
+    if any?(closes, bodies)
+      replaced(
+        table,
+        name,
+        [
+          {name:, alts: [[start, tail]]},
+          {name: start[:name], alts: base},
+          after
+        ]
+      )
+    else
+      replaced(
+        table,
+        name,
+        [{name:, alts: map((alt) -> concat_lists(alt, [tail]), base)}, after]
+      )
+    end
+  end
+end
+
+def paull(table, order, done)
+  if is_empty(order)
+    table
+  else
+    name = first(order)
+    alts = reduce(
+      fn(acc, j)
+        flat_map(
+          acc,
+          fn(alt)
+            if opens_with?(alt, j)
+              map(
+                (b) -> concat_lists(b, retsu::rest(alt)),
+                alts_named(table, j)
+              )
+            else
+              [alt]
+            end
+          end
+        )
+      end,
+      alts_named(table, name),
+      done
+    )
+    paull(
+      without_left_recursion(table, name, alts),
+      retsu::rest(order),
+      concat_lists(done, [name])
+    )
+  end
+end
+
+@doc """
+left_free: The rules with no left recursion, for a reader that cannot follow
+it: Paull's substitution over the rules that loop, the rule each other one
+opens with taken last, then each loop turned into a tail. A loop the
+substitution cannot reach is refused, naming its rules.
+
+    left_free([{name: "e", alts: [[ref("e"), lit("+")], [lit("1")]]}]) #=> [{name: "e", alts: [[lit("1"), ref("e_tail")]]}, {name: "e_tail", alts: [[], [lit("+"), ref("e_tail")]]}]
+"""
+def left_free(table)
+  loops = left_recursive(table)
+  edges = left_edges(table)
+  opened = (n) -> size(filter((m) -> member?(n, listed(get(edges, m))), loops))
+  done = paull(table, sort_keyed(opened, loops), [])
+  left = left_recursive(done)
+  if not is_empty(left)
+    raise(
+      :kiwari_left_recursion,
+      "GBNF reads no left recursion, and these rules still have it: #{join(left, ", ")}"
+    )
+  end
+  done
+end
+
+def gbnf_name(name)
+  if starts_with?(name, "_")
+    "hidden#{replace(name, "_", "-")}"
+  else
+    replace(name, "_", "-")
+  end
+end
+
+def spaced(s, lexical)
+  if lexical
+    s
+  else
+    "ws #{s}"
+  end
+end
+
+@doc """
+gbnf_item: An item as GBNF. Outside a token each literal, pattern and token is
+preceded by `ws`, the extras tree-sitter lets stand between tokens; inside
+a token, and before an immediate one, nothing is.
+
+    gbnf_item(seq([ref("_x"), immediate(ref("y"))]), false) #=> "hidden-x (y)"
+"""
+def gbnf_item(e, lexical)
+  k = e[:kind]
+  each = (xs) -> map((x) -> gbnf_item(x, lexical), xs)
+  if k == :lit
+    spaced(text_literal(e[:text]), lexical)
+  elsif k == :pat
+    spaced("(#{gbnf_re(re_parse(e[:source]))})", lexical)
+  elsif k == :ref
+    gbnf_name(e[:name])
+  elsif k == :token
+    spaced("(#{gbnf_item(e[:item], true)})", lexical)
+  elsif k == :immediate
+    "(#{gbnf_item(e[:item], true)})"
+  elsif k == :seq
+    if is_empty(e[:items])
+      "\"\""
+    else
+      join(each(e[:items]), " ")
+    end
+  elsif k == :choice
+    "(#{join(each(e[:items]), " | ")})"
+  elsif k == :rep
+    "(#{gbnf_item(e[:item], lexical)})*"
+  elsif k == :rep1
+    "(#{gbnf_item(e[:item], lexical)})+"
+  elsif k == :opt
+    "(#{gbnf_item(e[:item], lexical)})?"
+  else
+    gbnf_item(e[:item], lexical)
+  end
+end
+
+def gbnf_extra(g, e)
+  if e[:kind] == :ref
+    gbnf_item(
+      first(filter((r) -> r[:name] == e[:name], g[:rules]))[:body],
+      true
+    )
+  else
+    gbnf_item(e, true)
+  end
+end
+
+def gbnf_alt(alt)
+  join(map((x) -> gbnf_item(x, false), alt), " ")
+end
+
+def reserved_words(g)
+  r = g[:reserved]
+  if r.nil?
+    []
+  else
+    distinct(concat_lists(listed(r[:surface]), listed(r[:block])))
+  end
+end
+
+@doc """
+code_point: A pattern character's code point.
+
+    code_point({re: :char, hex: "1F"}) #=> 31
+    code_point({re: :char, text: "a"}) #=> 97
+    code_point({re: :char, text: "≡"}) #=> 8801
+"""
+def code_point(c)
+  if c[:text].nil?
+    reduce(
+      (n, d) -> n * 16 + position(d, chars("0123456789ABCDEF")),
+      0,
+      chars(c[:hex])
+    )
+  else
+    bs = text_bytes(c[:text])
+    lead = first(bs) % [0, 128, 32, 16, 8][size(bs)]
+    reduce((n, b) -> n * 64 + b % 64, lead, retsu::rest(bs))
+  end
+end
+
+@doc """
+point_char: The pattern character of a code point.
+
+    point_char(255) #=> {re: :char, hex: "FF"}
+    point_char(0) #=> {re: :char, hex: "0"}
+"""
+def point_char(n)
+  digit = chars("0123456789ABCDEF")[n % 16]
+  if n < 16
+    re_hex(digit)
+  else
+    re_hex("#{point_char(truncate(n / 16))[:hex]}#{digit}")
+  end
+end
+
+def range_without(lo, hi, points)
+  inside = filter((p) -> p >= lo and p <= hi, points)
+  if lo > hi
+    []
+  elsif is_empty(inside)
+    [[point_char(lo), point_char(hi)]]
+  else
+    p = first(inside)
+    concat_lists(
+      range_without(lo, p - 1, []),
+      range_without(p + 1, hi, retsu::rest(inside))
+    )
+  end
+end
+
+@doc """
+without_points: A one-character pattern that no longer matches the code points listed.
+
+    py_re(without_points(re_parse("[a-c]"), [98])) #=> "[\\U00000061\\U00000063]"
+"""
+def without_points(t, points)
+  k = t[:re]
+  if k == :class and t[:negated]
+    assoc(
+      t,
+      :ranges,
+      concat_lists(
+        t[:ranges],
+        map((p) -> [point_char(p), point_char(p)], points)
+      )
+    )
+  elsif k == :class
+    sorted = sort_keyed((p) -> p, points)
+    assoc(
+      t,
+      :ranges,
+      flat_map(
+        t[:ranges],
+        (r) -> range_without(code_point(first(r)), code_point(r[1]), sorted)
+      )
+    )
+  elsif k == :group
+    assoc(t, :item, without_points(t[:item], points))
+  elsif k == :cat and size(t[:items]) == 1
+    without_points(first(t[:items]), points)
+  elsif k == :alt
+    assoc(t, :items, map((x) -> without_points(x, points), t[:items]))
+  else
+    raise(
+      :kiwari_word,
+      "kiwari takes characters out of a class, not #{to_s(t)}"
+    )
+  end
+end
+
+@doc """
+word_parts: A word pattern as its first character, the character it repeats after, and
+what may close it: the shape `first more* after` of an identifier.
+"""
+def word_parts(tree)
+  items = if tree[:re] == :cat
+    tree[:items]
+  else
+    [tree]
+  end
+  again = items[1]
+  if again.nil? or
+      again[:re] != :rep or
+      again[:min] != 0 or
+      not again[:max].nil?
+    raise(
+      :kiwari_word,
+      "a word pattern is a first character, a repeated one and a close"
+    )
+  end
+  {start: first(items), more: again[:item], after: drop(2, items)}
+end
+
+@doc """
+word_node: A word that is none of `words`, from the `prefix` read so far, as GBNF: each
+character that keeps it on a word's path follows the path, any other
+leaves it, and it may end only where no word ends, or past a closing
+character there.
+"""
+def word_node(parts, words, prefix)
+  n = length(prefix)
+  kids = distinct(
+    map(
+      (w) -> chars(w)[n],
+      filter((w) -> starts_with?(w, prefix) and length(w) > n, words)
+    )
+  )
+  close = {re: :cat, items: parts[:after]}
+  free = "#{gbnf_re(re_rep(parts[:more], 0, nil))} #{gbnf_re(close)}"
+  from = if prefix == ""
+    parts[:start]
+  else
+    parts[:more]
+  end
+  leave = "#{gbnf_re(without_points(from, map((c) -> code_point({re: :char, text: c}), kids)))} #{free}"
+  steps = map(
+    (c) -> "#{text_literal(c)} #{word_node(parts, words, "#{prefix}#{c}")}",
+    kids
+  )
+  ends = if prefix == ""
+    []
+  elsif not member?(prefix, words)
+    [gbnf_re(close)]
+  elsif size(parts[:after]) == 1 and first(parts[:after])[:re] == :rep
+    [gbnf_re(first(parts[:after])[:item])]
+  else
+    []
+  end
+  "(#{join(concat_lists(concat_lists(steps, [leave]), ends), " | ")})"
+end
+
+@doc """
+gbnf: The grammar as GBNF, which llama.cpp and llguidance read to hold a
+model's output to it: `root` the first rule and the extras after it, `ws`
+the extras, and the rules without left recursion (`left_free`), which
+GBNF refuses. An empty spec is an empty grammar.
+
+    gbnf({rules: []}) #=> ""
+"""
+def gbnf(g)
+  rules = listed(g[:rules])
+  if is_empty(rules)
+    ""
+  else
+    table = left_free(
+      map((r) -> {name: r[:name], alts: alts_of(r[:body])}, rules)
+    )
+    names = concat_lists(%w[root ws], map((r) -> gbnf_name(r[:name]), table))
+    if distinct(names) != names
+      raise(
+        :kiwari_gbnf,
+        "two rules have one GBNF name among #{join(names, " ")}"
+      )
+    end
+    extras = map((e) -> gbnf_extra(g, e), listed(g[:extras]))
+    words = reserved_words(g)
+    line = fn(r)
+      if r[:name] == g[:word] and not is_empty(words)
+        body = first(filter((x) -> x[:name] == r[:name], rules))[:body]
+        "#{gbnf_name(r[:name])} ::= ws #{word_node(word_parts(token_re(body)), words, "")}"
+      else
+        "#{gbnf_name(r[:name])} ::= #{join(map(gbnf_alt, sort_keyed((alt) -> size(take(1, alt)), r[:alts])), " | ")}"
+      end
+    end
+    unlines(
+      concat_lists(
+        [
+          generated_by("#"),
+          "root ::= #{gbnf_name(first(rules)[:name])} ws",
+          "ws ::= (#{join(extras, " | ")})*"
+        ],
+        map(line, table)
+      )
+    )
+  end
 end
 
 @doc """
@@ -2657,4 +3826,187 @@ test "a grammar with no pipe operator paints its literals without one"
   assert operator_spellings(g) == []
   assert unpainted(g) == []
   assert operator_spellings(tiny([], [])) == ["|>"]
+end
+
+test "an empty spec gives an empty grammar, in Lark and in GBNF"
+  assert lark(canonical({rules: []})) == ""
+  assert gbnf(canonical({rules: []})) == ""
+  assert lark(canonical(tiny([], []))) == ""
+  assert gbnf(canonical(tiny([], []))) == ""
+end
+
+test "the canonical grammar keeps no spelling a B-code refuses, and blue's still reads each"
+  gone = refused(blue)
+  assert member?("&&", gone)
+  assert member?("≡", gone)
+  assert every?((s) -> member?(s, literals(blue)), gone)
+  kept = literals(canonical(blue))
+  assert filter((s) -> member?(s, kept), gone) == []
+  assert member?("and", kept)
+  assert refused(canonical(blue)) == []
+end
+
+test "`a && b` has no literal in the canonical Lark and GBNF, and `and` has one"
+  l = lark(canonical(blue))
+  g = gbnf(canonical(blue))
+  assert contains?(l, "\"and\"")
+  assert contains?(g, "\"and\"")
+  assert contains?(l, "\"&&\"") == false
+  assert contains?(g, "\"&&\"") == false
+  assert contains?(tree_sitter_js(blue), "'&&'")
+end
+
+test "a rule left matching nothing leaves, and every reference to it"
+  g = tiny(
+    [
+      rule("word", choice([ref("gone"), lit("x")]), nil),
+      rule("gone", lit("&&"), nil)
+    ],
+    [%w[x punctuation], %w[&& operator]]
+  )
+  c = canonical(assoc(g, :infix, [{op: "and", aliases: ["&&"]}]))
+  assert map((r) -> r[:name], c[:rules]) == ["word"]
+  assert first(c[:rules])[:body] == choice([lit("x")])
+end
+
+test "blue's GBNF has no left recursion and holds words to the reserved ones"
+  table = left_free(
+    map(
+      (r) -> {name: r[:name], alts: alts_of(r[:body])},
+      canonical(blue)[:rules]
+    )
+  )
+  assert left_recursive(table) == []
+  assert left_recursive(
+    map(
+      (r) -> {name: r[:name], alts: alts_of(r[:body])},
+      canonical(blue)[:rules]
+    )
+  ) != []
+  g = gbnf(canonical(blue))
+  assert starts_with?(g, "# Generated")
+  assert contains?(g, "root ::= source-file ws")
+  assert contains?(
+    g,
+    "identifier ::= ws (\"i\" (\"f\" ([\\U00000041-\\U0000005A\\U00000061-\\U0000007A"
+  )
+end
+
+test "a pattern reads its escapes and refuses one it does not know"
+  assert py_re(re_parse("[^\\x00-\\x1F\\p{Cc}]")) ==
+    "[^\\U00000000-\\U0000001F\\U00000000-\\U0000001F\\U0000007F-\\U0000009F]"
+  assert gbnf_re(re_parse("\\u{10FFFF}")) == "\"\\U0010FFFF\""
+  assert py_re(re_parse("\\.")) == "\\."
+  assert begin
+    re_parse("\\w")
+  rescue e
+    e.kind
+  end == :kiwari_pattern
+  assert begin
+    re_parse("(a")
+  rescue e
+    e.kind
+  end == :kiwari_pattern
+end
+
+test "a token naming a rule is refused, and a literal token reads as its characters"
+  assert py_re(token_re(seq([lit("#=>"), pat("[^\\n]*")]))) ==
+    "#=>(?:[^\\U0000000A])*"
+  assert begin
+    token_re(seq([ref("x")]))
+  rescue e
+    e.kind
+  end == :kiwari_token
+end
+
+test "a quote in a Lark pattern is written by its code"
+  assert py_char({re: :char, text: "\""}, "") == "\\x22"
+  assert py_re(re_parse("[\\\\\"]")) == "[\\\\\\x22]"
+end
+
+test "a pattern reads every form blue's grammar uses and refuses a broken one"
+  refusal = fn(f)
+    begin
+      f()
+      nil
+    rescue e
+      e.kind
+    end
+  end
+  assert refusal(() -> re_parse("a)")) == :kiwari_pattern
+  assert refusal(() -> re_parse("\\u{12")) == :kiwari_pattern
+  assert refusal(() -> re_parse("[ab")) == :kiwari_pattern
+  assert refusal(() -> re_parse("\\p{Nope}")) == :kiwari_pattern
+  assert py_re(re_parse(".")) == "[^\\U0000000A]"
+  assert py_re(re_parse("\\t\\r\\d")) ==
+    "\\U00000009\\U0000000D[\\U00000030-\\U00000039]"
+  assert py_re(re_parse("[\\s]")) == py_re(re_parse("\\s"))
+  assert py_re(re_parse("a{2}b{2,}c+d?e{1,3}")) ==
+    "(?:a){2}(?:b){2,}(?:c)+(?:d)?(?:e){1,3}"
+  assert gbnf_re(re_parse("a|")) == "(\"a\" | \"\")"
+  assert py_re({re: :cat, items: [{re: :char, text: line_break}]}) == "\\n"
+  assert gbnf_re({re: :cat, items: [{re: :char, text: line_break}]}) ==
+    "\"\\n\""
+  assert gbnf_re(re_parse("[\\-\\]]")) == "[\\x2D\\x5D]"
+end
+
+test "a token reads every combinator, and the renderers refuse what they cannot write"
+  refusal = fn(f)
+    begin
+      f()
+      nil
+    rescue e
+      e.kind
+    end
+  end
+  t = token_re(choice([lit("a"), rep(lit("b")), rep1(lit("c")), opt(lit("d"))]))
+  assert py_re(t) == "(?:a|(?:b)*|(?:c)+|(?:d)?)"
+  assert refusal(() -> lark_ignore(ref("rule"), [])) == :kiwari_extra
+  assert gbnf_item(seq([]), false) == "\"\""
+  assert gbnf_item(rep1(lit("a")), true) == "(\"a\")+"
+  assert reserved_words({}) == []
+  assert refusal(
+    () -> gbnf(tiny([rule("ws", lit("x"), nil)], [%w[x punctuation]]))
+  ) == :kiwari_gbnf
+  assert refusal(() -> without_points(re_parse("ab"), [1])) == :kiwari_word
+  assert refusal(() -> word_parts(re_parse("a"))) == :kiwari_word
+  assert py_re(without_points(re_parse("[^a]"), [98])) == "[^a\\U00000062]"
+end
+
+test "a loop past a part that can match nothing is refused, not left for GBNF to find"
+  refusal = fn(f)
+    begin
+      f()
+      nil
+    rescue e
+      e.kind
+    end
+  end
+  table = [{name: "a", alts: [[opt(lit("x")), ref("a"), lit("y")], [lit("z")]]}]
+  assert left_recursive(table) == ["a"]
+  assert refusal(() -> left_free(table)) == :kiwari_left_recursion
+end
+
+test "pruning takes out every combinator a refused spelling leaves empty"
+  gone = ["&&"]
+  assert pruned(choice([lit("&&")]), gone, []).nil?
+  assert pruned(rep(lit("&&")), gone, []) == seq([])
+  assert pruned(rep1(lit("&&")), gone, []).nil?
+  assert pruned(field("f", lit("x")), gone, []) == field("f", lit("x"))
+  assert pruned(pat("x"), gone, []) == pat("x")
+end
+
+test "a word that is a reserved word's prefix, or past one, stays a word"
+  parts = word_parts(re_parse("[a-z][a-z]*"))
+  node = word_node(parts, %w[if ifx], "")
+  assert starts_with?(node, "(\"i\" (\"f\" (\"x\" (")
+end
+
+test "a word pattern that is one character alone is refused"
+  assert begin
+    word_parts(re_hex("41"))
+    nil
+  rescue e
+    e.kind
+  end == :kiwari_word
 end
